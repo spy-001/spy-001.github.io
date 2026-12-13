@@ -2966,13 +2966,13 @@ function showTabLocked(){
   $("tabGuard").classList.add("on");
   try{window.close()}catch(_){}
 }
-
+  
 async function activateCurrentTab(){
   tabState="ACTIVE";
   $("tabGuard").classList.remove("on");
   roomsData=await loadRoomsState();
   await loadOutboxState();
-  await saveRoomsState();
+  if(Object.keys(roomsData).length>0)await saveRoomsState();
   renderHome();
   syncAllRoomConnections();
   syncPushSubscription();
