@@ -58,7 +58,8 @@ async function encryptWebPushPayload(sub, payloadText) {
 
 async function sendEncryptedWebPush(sub, payloadText, env) {
   const url = new URL(sub.endpoint);
-  const jwt = await makeVapidJwt(url.origin, env.VAPID_SUBJECT, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
+  const subject = env.VAPID_SUBJECT || "mailto:admin@example.com";
+  const jwt = await makeVapidJwt(url.origin, subject, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
   const bodyBytes = await encryptWebPushPayload(sub, payloadText);
   return fetch(sub.endpoint, {
     method: "POST",
@@ -109,11 +110,14 @@ export default {
       const list = JSON.parse((await env.SUBS.get(roomHash)) || "[]");
       const targets = list.filter((s) => s.endpoint !== body.senderEndpoint && s.keys);
       const valid = [];
+      const results = [];
       await Promise.all(
         targets.map(async (t) => {
           const isMentioned = mentionAll || (t.mentionHash && mHashes.has(t.mentionHash));
           const payloadText = JSON.stringify({ rid, mentioned: !!isMentioned });
           const res = await sendEncryptedWebPush(t, payloadText, env);
+          const errTxt = res.ok ? "" : await res.text().catch(() => "");
+          results.push({ status: res.status, ok: res.ok, err: errTxt.slice(0, 120) });
           if (res.status !== 404 && res.status !== 410) valid.push(t);
         })
       );
@@ -122,7 +126,7 @@ export default {
         if (selfSub) valid.push(selfSub);
         await env.SUBS.put(roomHash, JSON.stringify(valid), { expirationTtl: 2592000 });
       }
-      return new Response(JSON.stringify({ sent: targets.length }), { headers: { ...cors, "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ sent: targets.length, results }), { headers: { ...cors, "Content-Type": "application/json" } });
     }
 
     return new Response("Not Found", { status: 404, headers: cors });
