@@ -1,0 +1,27 @@
+{
+  "name": "TEXT_CHAT // E2EE Messenger",
+  "short_name": "TEXT_CHAT",
+  "description": "End-to-End Encrypted Messenger",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#020806",
+  "theme_color": "#06140f",
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
