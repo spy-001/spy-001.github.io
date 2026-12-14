@@ -4,12 +4,25 @@ const b64uToU8 = (s) => {
 };
 const u8ToB64u = (u8) =>
   btoa(String.fromCharCode(...u8)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const concatU8 = (...arrs) => {
   const out = new Uint8Array(arrs.reduce((a, b) => a + b.length, 0));
   let off = 0;
   for (const a of arrs) { out.set(a, off); off += a.length; }
   return out;
 };
+
+async function verifyHmacProof(secretHex, roomHash, ts, proofHex) {
+  if (!secretHex || !proofHex || typeof ts !== "number") return false;
+  if (Math.abs(Date.now() - ts) > 60000) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secretHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expected = toHex(await crypto.subtle.sign("HMAC", key, enc.encode(`${roomHash}|${ts}`)));
+  if (expected.length !== proofHex.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ proofHex.charCodeAt(i);
+  return diff === 0;
+}
 
 async function makeVapidJwt(audience, subject, pubKeyB64u, privKeyB64u) {
   const pubBytes = b64uToU8(pubKeyB64u);
@@ -93,28 +106,51 @@ export default {
     if (roomHash.length < 32) return new Response("Invalid RoomHash", { status: 400, headers: cors });
 
     const { pathname } = new URL(request.url);
+    const rawStore = await env.SUBS.get(roomHash);
+    let record = { secret: "", subs: [] };
+    if (rawStore) {
+      try {
+        const parsed = JSON.parse(rawStore);
+        if (Array.isArray(parsed)) record.subs = parsed;
+        else if (parsed && Array.isArray(parsed.subs)) record = parsed;
+      } catch (_) {}
+    }
 
     if (pathname === "/sub" && body.subscription?.endpoint && body.subscription?.keys) {
+      const incomingSecret = String(body.roomSecret || "").replace(/[^a-f0-9]/gi, "").slice(0, 64);
+      const proof = String(body.proof || "").replace(/[^a-f0-9]/gi, "").slice(0, 64);
+      if (incomingSecret.length !== 64 || !(await verifyHmacProof(incomingSecret, roomHash, body.ts, proof))) {
+        return new Response("Invalid Proof", { status: 401, headers: cors });
+      }
+      if (record.secret && record.secret !== incomingSecret) {
+        return new Response("Passkey Mismatch", { status: 403, headers: cors });
+      }
+      record.secret = incomingSecret;
       const mentionHash = String(body.mentionHash || "").replace(/[^a-f0-9]/gi, "").slice(0, 64);
-      const list = JSON.parse((await env.SUBS.get(roomHash)) || "[]");
-      const next = list.filter((s) => s.endpoint !== body.subscription.endpoint);
+      const next = record.subs.filter((s) => s.endpoint !== body.subscription.endpoint);
       next.push({ endpoint: body.subscription.endpoint, keys: body.subscription.keys, mentionHash });
-      await env.SUBS.put(roomHash, JSON.stringify(next.slice(-25)), { expirationTtl: 2592000 });
+      record.subs = next.slice(-25);
+      await env.SUBS.put(roomHash, JSON.stringify(record), { expirationTtl: 2592000 });
       return new Response(JSON.stringify({ ok: true }), { headers: { ...cors, "Content-Type": "application/json" } });
     }
 
     if (pathname === "/notify") {
-      const rid = String(body.rid || "").replace(/\D/g, "").slice(0, 18);
+      if (!record.secret || record.subs.length === 0) {
+        return new Response(JSON.stringify({ sent: 0 }), { headers: { ...cors, "Content-Type": "application/json" } });
+      }
+      const proof = String(body.proof || "").replace(/[^a-f0-9]/gi, "").slice(0, 64);
+      if (!(await verifyHmacProof(record.secret, roomHash, body.ts, proof))) {
+        return new Response("Unauthorized Notify", { status: 401, headers: cors });
+      }
       const mentionAll = !!body.mentionAll;
       const mHashes = new Set(Array.isArray(body.mentionHashes) ? body.mentionHashes.map((h) => String(h).slice(0, 64)) : []);
-      const list = JSON.parse((await env.SUBS.get(roomHash)) || "[]");
-      const targets = list.filter((s) => s.endpoint !== body.senderEndpoint && s.keys);
+      const targets = record.subs.filter((s) => s.endpoint !== body.senderEndpoint && s.keys);
       const valid = [];
       const results = [];
       await Promise.all(
         targets.map(async (t) => {
           const isMentioned = mentionAll || (t.mentionHash && mHashes.has(t.mentionHash));
-          const payloadText = JSON.stringify({ rid, mentioned: !!isMentioned });
+          const payloadText = JSON.stringify({ roomHash, mentioned: !!isMentioned });
           const res = await sendEncryptedWebPush(t, payloadText, env);
           const errTxt = res.ok ? "" : await res.text().catch(() => "");
           results.push({ status: res.status, ok: res.ok, err: errTxt.slice(0, 120) });
@@ -122,9 +158,10 @@ export default {
         })
       );
       if (valid.length !== targets.length) {
-        const selfSub = list.find((s) => s.endpoint === body.senderEndpoint);
+        const selfSub = record.subs.find((s) => s.endpoint === body.senderEndpoint);
         if (selfSub) valid.push(selfSub);
-        await env.SUBS.put(roomHash, JSON.stringify(valid), { expirationTtl: 2592000 });
+        record.subs = valid;
+        await env.SUBS.put(roomHash, JSON.stringify(record), { expirationTtl: 2592000 });
       }
       return new Response(JSON.stringify({ sent: targets.length, results }), { headers: { ...cors, "Content-Type": "application/json" } });
     }
